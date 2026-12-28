@@ -1,0 +1,53 @@
+# The API with its demo page, a worker and PostgreSQL 16. Open http://localhost:8304
+x-app: &app
+  build: .
+  image: feedline
+  init: true # so that the containers stop at once, and the demo worker can kill itself
+  environment:
+    LOG_CHANNEL: stderr
+    DB_URL: postgresql://postgres:${POSTGRES_PASSWORD:-local-demo-only}@db:5432/feedline
+    # Small numbers for the demo page. The defaults are in config/feed.php.
+    FEED_CELEBRITY_FOLLOWERS: "3000"
+    FEED_BATCH: "100"
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: feedline
+      # Local demo only. The port is not published outside this compose network.
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-local-demo-only}
+    volumes:
+      - feeds:/var/lib/postgresql/data
+    healthcheck:
+      # Over TCP: during first-time setup the server answers only on its socket.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d feedline"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  web:
+    <<: *app
+    command: ["sh", "-c", "php artisan migrate --force && php artisan demo:seed && exec apache2-foreground"]
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8304:80" # no sign-in, so local only
+    healthcheck:
+      test: ["CMD", "php", "-r", "exit(@file_get_contents('http://127.0.0.1/health') === false ? 1 : 0);"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  worker:
+    <<: *app
+    # The slow worker of the demo page. For real use: php artisan feed:work
+    command: ["php", "artisan", "demo:work"]
+    restart: on-failure
+    depends_on:
+      web:
+        condition: service_healthy
+
+volumes:
+  feeds:

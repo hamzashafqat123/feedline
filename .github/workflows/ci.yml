@@ -1,0 +1,120 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.3"
+          extensions: curl, mbstring, pdo_pgsql
+          coverage: none
+
+      - name: Install dependencies
+        run: composer install --no-interaction --no-progress --prefer-dist
+
+      - name: Lint (Laravel Pint)
+        run: composer lint
+
+      - name: Static analysis (PHPStan)
+        run: composer analyse
+
+      - name: Tests against PostgreSQL 16
+        run: composer test
+        env:
+          FEEDLINE_TEST_DB_URL: postgresql://postgres:postgres@127.0.0.1:5432/postgres
+
+  docker:
+    runs-on: ubuntu-latest
+    needs: test
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Start PostgreSQL, the API and the worker
+        run: docker compose up --build --detach --wait --wait-timeout 240
+
+      - name: The API keeps its promises
+        run: bash scripts/smoke.sh
+
+      - name: The worker is killed in the middle of a fan-out to 2002 followers, and another one finishes it
+        run: |
+          base=http://127.0.0.1:8304
+          state=$(curl -fsS "$base/demo/state")
+          reader=$(jq '.readers[0].id' <<< "$state")
+          author=$(jq '.authors[0].id' <<< "$state")
+          post=$(curl -fsS "$base/api/posts" -H 'Content-Type: application/json' -d "{\"author_id\": $author, \"body\": \"kill the worker\"}" | jq .id)
+          until [ "$(curl -fsS "$base/demo/state" | jq .post.reached)" -ge 200 ]; do sleep 0.1; done
+          docker compose kill worker
+
+          reached=$(curl -fsS "$base/demo/state" | jq .post.reached)
+          echo "$reached of 2002 when the worker died"
+          test "$reached" -lt 2002 # or the kill came too late to prove anything
+          first=$(curl -fsS "$base/api/users/$reader/feed?limit=50" | jq -c "[.items[] | select(.id == $post) | .source]")
+          test "$first" = '["merged"]'
+
+          docker compose up --detach --no-recreate --wait --wait-timeout 180
+          for _ in $(seq 120); do
+            [ "$(curl -fsS "$base/api/posts/$post" | jq -r .delivery)" = pushed ] && break
+            sleep 1
+          done
+          test "$(curl -fsS "$base/api/users/$reader/feed?limit=50" | jq -c "[.items[] | select(.id == $post) | .source]")" = '["stored"]'
+          stored=$(docker compose exec -T db psql -U postgres -d feedline -tAc "SELECT count(*), count(DISTINCT user_id) FROM feed_entries WHERE post_id = $post")
+          test "$stored" = '2002|2002'
+
+      - name: PostgreSQL is killed while posts come in, and every confirmed post is in the feed once
+        run: |
+          api=http://127.0.0.1:8304/api
+          send() { curl -sS --max-time 60 -H 'Content-Type: application/json' "$@"; }
+          author=$(send "$api/users" -d '{"name": "Crash author"}' | jq .id)
+          reader=$(send "$api/users" -d '{"name": "Crash reader"}' | jq .id)
+          send -f -X PUT "$api/users/$reader/following/$author"
+          mkdir answers
+          seq 1500 | xargs -P 10 -I{} curl -sS --max-time 60 -o answers/{} -w '{} %{http_code}\n' "$api/posts" \
+            -H 'Content-Type: application/json' -d "{\"author_id\": $author, \"body\": \"post {}\"}" > answers.txt &
+          until [ "$(grep -c ' 201$' answers.txt || true)" -ge 20 ]; do sleep 0.1; done
+          docker compose kill db
+          docker compose up --detach --no-recreate --wait --wait-timeout 180
+          wait
+          grep -qv ' 201$' answers.txt # or the kill came too late to prove anything
+          for n in $(sed -n 's/ 201$//p' answers.txt); do jq .id "answers/$n"; done > confirmed.txt
+
+          before=''
+          : > feed.txt
+          while :; do
+            page=$(send -f "$api/users/$reader/feed?limit=100$before")
+            jq '.items[].id' <<< "$page" >> feed.txt
+            [ "$(jq .next <<< "$page")" != null ] || break
+            before="&before=$(jq .next <<< "$page")"
+          done
+          sort -rnu feed.txt | cmp - feed.txt # strictly descending, so nothing is there twice
+          missing=$(comm -23 <(sort confirmed.txt) <(sort feed.txt))
+          echo "$(wc -l < confirmed.txt) confirmed, $(wc -l < feed.txt) in the feed, missing: ${missing:-none}"
+          test -z "$missing"
+
+      - name: Logs
+        if: always()
+        run: docker compose logs --tail 60
